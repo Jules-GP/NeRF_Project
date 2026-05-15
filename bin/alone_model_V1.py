@@ -7,42 +7,6 @@ import torch.nn as nn
 import matplotlib.pyplot as plt
 
 
-def load_dataset(path, imgsPath, device):
-    data = np.load(path)
-
-    paths = data["paths"]
-    matrices = data["matrices"]
-    f = float(data["f"].item()) if hasattr(data["f"], 'item') else float(data["f"])
-    images = []
-    H, W = None, None
-    for path in paths:
-        raw  = cv2.imread(f"{imgsPath}/{path}.png", cv2.IMREAD_UNCHANGED)
-        if raw is None : continue
-        raw = raw.astype(np.float32) / 255.0
-
-        if H is None or W is None:
-            H, W = raw.shape[:2]
-
-        if raw.shape[2] == 4: # SI RGBA
-            raw = cv2.cvtColor(raw, cv2.COLOR_BGRA2RGBA)
-        else: # SI RGB
-            raw = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
-
-
-        if raw.shape[2] == 4:
-            rgb_np   = raw[:, :, :3] # CANNAUX RGB
-            alpha_np = raw[:, :, 3:4] # CANAL Alpha
-            img_np   = rgb_np * alpha_np + (1.0 - alpha_np)
-        else:
-            img_np = raw[:, :, :3]
-
-        images.append(img_np)
-
-    images = torch.tensor(np.stack(images), dtype=torch.float32).to(device)
-    matrices = torch.tensor(np.stack(matrices), dtype=torch.float32).to(device)
-
-    return images, matrices, f, H, W
-
 def get_rays(H, W, f, T, device):
 
     R = T[:3, :3]   # (3,3)

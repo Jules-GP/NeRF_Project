@@ -5,67 +5,14 @@ import torch
 import torch.nn.functional as F
 import torch.nn as nn
 import matplotlib.pyplot as plt
+from nerf_utils import load_dataset, get_rays, volume_render
 
 L_XYZ   = 10
 L_DIR   = 4
 DIM_XYZ = 3 + 3 * 2 * L_XYZ
 DIM_DIR = 3 + 3 * 2 * L_DIR
 
-def load_dataset(path, imgsPath, device):
-    data = np.load(path)
 
-    paths = data["paths"]
-    matrices = data["matrices"]
-    f = float(data["f"].item()) if hasattr(data["f"], 'item') else float(data["f"])
-    images = []
-    H, W = None, None
-    for path in paths:
-        raw  = cv2.imread(f"{imgsPath}/{path}.png", cv2.IMREAD_UNCHANGED)
-        if raw is None : continue
-        raw = raw.astype(np.float32) / 255.0
-
-        if H is None or W is None:
-            H, W = raw.shape[:2]
-
-        if raw.shape[2] == 4: # SI RGBA
-            raw = cv2.cvtColor(raw, cv2.COLOR_BGRA2RGBA)
-        else: # SI RGB
-            raw = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
-
-
-        if raw.shape[2] == 4:
-            rgb_np   = raw[:, :, :3] # CANNAUX RGB
-            alpha_np = raw[:, :, 3:4] # CANAL Alpha
-            img_np   = rgb_np * alpha_np + (1.0 - alpha_np)
-        else:
-            img_np = raw[:, :, :3]
-
-        images.append(img_np)
-
-    images = torch.tensor(np.stack(images), dtype=torch.float32).to(device)
-    matrices = torch.tensor(np.stack(matrices), dtype=torch.float32).to(device)
-
-    return images, matrices, f, H, W
-
-def get_rays(H, W, f, T, device):
-
-    R = T[:3, :3]   # (3,3)
-    t = T[:3,  3]   # (3,)
-
-    cx, cy = W / 2.0, H / 2.0
-    u = torch.arange(W, dtype=torch.float32, device=device)
-    v = torch.arange(H, dtype=torch.float32, device=device)
-    vv, uu = torch.meshgrid(v, u, indexing="ij") # GRILLE DE COORDONNEES u, v
-
-    x_cam = (uu - cx) / f
-    y_cam = -(vv - cy) / f
-    z_cam = -torch.ones_like(x_cam)
-
-    d_cam = torch.stack([x_cam, y_cam, z_cam], dim=-1).reshape(-1, 3)
-    rays_d = d_cam @ R.T    # (H*W, 3)
-    rays_o = t.expand(H*W, -1)   # (H*W, 3)
-
-    return rays_o, rays_d
 
 
 def sample_stratified(rays_o, rays_d, t_near, t_far, N, device, perturb = False):
@@ -86,35 +33,7 @@ def sample_stratified(rays_o, rays_d, t_near, t_far, N, device, perturb = False)
 
     return z, points_3D
 
-def volume_render(rgb, sigma_raw, z_vals, rays_d, white_bkgd = True, raw_noise_std = 0):
 
-    B = rgb.shape[0]
-
-    deltas = z_vals[:, 1:] - z_vals[:, :-1]          # (B, N-1)
-    deltas = torch.cat([deltas, 1e10 * torch.ones(B, 1, device=z_vals.device)], dim=-1)
-    deltas = deltas * torch.norm(rays_d, dim=-1, keepdim=True)
-
-
-    if raw_noise_std > 0:
-        sigma_raw = sigma_raw + torch.randn_like(sigma_raw) * raw_noise_std 
-    
-    sigma = F.relu(sigma_raw)
-
-    alpha = 1.0 - torch.exp(-sigma * deltas)
-
-    T = torch.cumprod(
-        torch.cat([torch.ones(B, 1, device=z_vals.device), 1 - alpha[:, :-1] + 1e-10], dim=-1),
-        dim=-1
-    ) # (B, N)
-
-    weights = T * alpha
-    rgb_map = torch.sum(weights[:, :, None] * rgb, dim=1)
-
-    if white_bkgd:
-        acc = weights.sum(dim=-1, keepdim=True)
-        rgb_map = rgb_map + (1.0 - acc)
-
-    return rgb_map, weights
 
 def positional_encoding(p, L):
     freqs = 2 ** torch.arange(L, dtype=p.dtype, device=p.device)
@@ -420,7 +339,7 @@ def train(train_path, imgs_train_Path, test_path, imgs_test_Path, run_name,
             print(f"iter {i:6d}  loss {loss.item():.5f}  PSNR_f {psnr_f.item():.2f} dB")
 
         # render de validation sur une vue test
-        if i % 100 == 0 and i > 0:
+        if i % 10000 == 0 and i > 0:
             torch.cuda.empty_cache()
             ro_te, rd_te = get_rays(H, W, f, matrices_te[0], device)
             render_image(coarse_mlp, fine_mlp, ro_te, rd_te, t_near, t_far, N_c, N_f,
@@ -429,7 +348,7 @@ def train(train_path, imgs_train_Path, test_path, imgs_test_Path, run_name,
             torch.cuda.empty_cache()
 
         # checkpoint
-        if i % 100 == 0 and i > 0:
+        if i % 10000 == 0 and i > 0:
             torch.save({
                 'iter': i,
                 'coarse_state_dict':    coarse_mlp.state_dict(),
@@ -464,19 +383,19 @@ if __name__ == "__main__":
     print("device:", device)
 
     train(
-        train_path  = "Datasets/lego/dataset_train.npz",
-        imgs_train_Path = "Datasets/lego/",
+        train_path  = "../Datasets/marshall/marshall_train_large_modified2.npz",
+        imgs_train_Path = "../Datasets/marshall/",
         # test_path   = "Datasets/lego/dataset_test.npz",
         # imgs_test_Path = "Datasets/lego/dataset_test",
 
-        test_path   = "Datasets/lego/dataset_test.npz",
-        imgs_test_Path = "Datasets/lego/",
+        test_path   = "../Datasets/marshall/marshall_test_large_modified2.npz",
+        imgs_test_Path = "../Datasets/marshall/",
 
-        run_name    = "run_v4_3",
+        run_name    = "../Results/Marshall/1",
         n_iters     = 500_000,
         batch_size  = 1024,
-        t_near      = 2.0,
-        t_far       = 6.0,
+        t_near      = 0.1,
+        t_far       = 2.0,
         lr          = 5e-4,
         device      = device,
         L_xyz = 10,

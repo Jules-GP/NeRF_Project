@@ -1,50 +1,24 @@
 import numpy as np
-import torch
 import cv2
+import torch
 import torch.nn.functional as F
-import torch.nn as nn
-import matplotlib.pyplot as plt
 
-class NeRF_v3(nn.Module):
-    def __init__(self, L_xyz=10, L_dir=4, hidden=256, depth=8):
-        super().__init__()
+def load_dataset(path, imgsPath, device, downscale=1):
+    """
+    Method to load the dataset for NeRF training.
+    Args:
+        path (str): Path to the .npz file containing the dataset information.
+        imgsPath (str): Path to the directory containing the images.
+        device (torch.device): The device to load the data onto (e.g., 'cuda' or 'cpu').
+        downscale (int): Downsampling factor for images (1 = full, 2 = half, 4 = quarter, ...).
 
-        self.L_xyz = L_xyz
-        self.L_dir = L_dir
-
-        self.dim_xyz = 3 + 3 * 2 * L_xyz
-        self.dim_dir = 3 + 3 * 2 * L_dir
-        
-
-        self.pts_linears = nn.ModuleList(
-            [nn.Linear(self.dim_xyz, hidden)] + [
-                nn.Linear(hidden + self.dim_xyz, hidden) if i == 4 else nn.Linear(hidden, hidden)
-                for i in range(1, depth)
-            ]
-        )
-
-        self.sigma_linear = nn.Linear(hidden, 1)
-        self.feature_linear = nn.Linear(hidden, hidden)
-        self.views_linear = nn.Linear(hidden + self.dim_dir, hidden // 2)
-        self.rgb_linear = nn.Linear(hidden // 2, 3)
-
-    def forward(self, pts_enc, dirs):
-        x = pts_enc
-        for i, layer in enumerate(self.pts_linears):
-            if i == 4:
-                x = torch.cat([pts_enc, x], dim=-1)
-            x = F.relu(layer(x))
-
-        sigma_raw = self.sigma_linear(x).squeeze(-1)
-
-        feat = self.feature_linear(x)         # (B*N, hidden)
-        h    = torch.cat([feat, dirs], dim=-1)      # (B*N, hidden + )
-        h    = F.relu(self.views_linear(h))     # (B*N, 128)
-        rgb  = F.sigmoid(self.rgb_linear(h))    # (B*N, 3)
-
-        return rgb, sigma_raw
-    
-def load_dataset(path, imgsPath, device):
+    Returns:
+        images (torch.Tensor): A tensor containing the loaded images.
+        matrices (torch.Tensor): A tensor containing the camera matrices.
+        f (float): The focal length of the camera (scaled).
+        H (int): The height of the images (scaled).
+        W (int): The width of the images (scaled).
+    """
     data = np.load(path)
 
     paths = data["paths"]
@@ -52,23 +26,29 @@ def load_dataset(path, imgsPath, device):
     f = float(data["f"].item()) if hasattr(data["f"], 'item') else float(data["f"])
     images = []
     H, W = None, None
-    for path in paths:
-        raw  = cv2.imread(f"{imgsPath}/{path}.png", cv2.IMREAD_UNCHANGED)
-        if raw is None : continue
+    for p in paths:
+        raw = cv2.imread(f"{imgsPath}/{p}", cv2.IMREAD_UNCHANGED)
+        if raw is None:
+            continue
         raw = raw.astype(np.float32) / 255.0
+
+        # Downscale AVANT toute autre opération pour économiser de la mémoire
+        if downscale > 1:
+            new_h = raw.shape[0] // downscale
+            new_w = raw.shape[1] // downscale
+            raw = cv2.resize(raw, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
         if H is None or W is None:
             H, W = raw.shape[:2]
 
-        if raw.shape[2] == 4: # SI RGBA
+        if raw.shape[2] == 4:  # RGBA
             raw = cv2.cvtColor(raw, cv2.COLOR_BGRA2RGBA)
-        else: # SI RGB
+        else:  # RGB
             raw = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
 
-
         if raw.shape[2] == 4:
-            rgb_np   = raw[:, :, :3] # CANNAUX RGB
-            alpha_np = raw[:, :, 3:4] # CANAL Alpha
+            rgb_np   = raw[:, :, :3]
+            alpha_np = raw[:, :, 3:4]
             img_np   = rgb_np * alpha_np + (1.0 - alpha_np)
         else:
             img_np = raw[:, :, :3]
@@ -78,24 +58,59 @@ def load_dataset(path, imgsPath, device):
     images = torch.tensor(np.stack(images), dtype=torch.float32).to(device)
     matrices = torch.tensor(np.stack(matrices), dtype=torch.float32).to(device)
 
+    # IMPORTANT : adapter la focale au downscale
+    f = f / downscale
+
     return images, matrices, f, H, W
 
-def load_models(ckpt_path, coarse_model, fine_model, L_xyz=10, L_dir=4, device=None):
-    if device is None:
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+def get_rays(H, W, f, T, device):
+    """
+    Compute ray origins and directions for all pixels in the image
+    """
+    R = T[:3, :3]   # (3,3)
+    t = T[:3,  3]   # (3,)
+
+    cx, cy = W / 2.0, H / 2.0
+    u = torch.arange(W, dtype=torch.float32, device=device)
+    v = torch.arange(H, dtype=torch.float32, device=device)
+    vv, uu = torch.meshgrid(v, u, indexing="ij") # GRILLE DE COORDONNEES u, v
+
+    x_cam = (uu - cx) / f
+    y_cam = -(vv - cy) / f
+    z_cam = -torch.ones_like(x_cam)
+
+    d_cam = torch.stack([x_cam, y_cam, z_cam], dim=-1).reshape(-1, 3)
+    rays_d = d_cam @ R.T    # (H*W, 3)
+    rays_o = t.expand(H*W, -1)   # (H*W, 3)
+
+    return rays_o, rays_d
+
+def volume_render(rgb, sigma_raw, z_vals, rays_d, white_bkgd = True, raw_noise_std = 0):
+
+    B = rgb.shape[0]
+
+    deltas = z_vals[:, 1:] - z_vals[:, :-1]          # (B, N-1)
+    deltas = torch.cat([deltas, 1e10 * torch.ones(B, 1, device=z_vals.device)], dim=-1)
+    deltas = deltas * torch.norm(rays_d, dim=-1, keepdim=True)
+
+
+    if raw_noise_std > 0:
+        sigma_raw = sigma_raw + torch.randn_like(sigma_raw) * raw_noise_std 
     
-    coarse_mlp = coarse_model(L_xyz, L_dir).to(device)
-    fine_mlp   = fine_model(L_xyz, L_dir).to(device)
+    sigma = F.relu(sigma_raw)
 
-    ckpt = torch.load(ckpt_path, map_location=device)
+    alpha = 1.0 - torch.exp(-sigma * deltas)
 
-    if 'coarse_state_dict' in ckpt:
-        coarse_mlp.load_state_dict(ckpt['coarse_state_dict'])
-        fine_mlp.load_state_dict(ckpt['fine_state_dict'])
-    else:
-        # Vieux format coarse seul
-        coarse_mlp.load_state_dict(ckpt)
+    T = torch.cumprod(
+        torch.cat([torch.ones(B, 1, device=z_vals.device), 1 - alpha[:, :-1] + 1e-10], dim=-1),
+        dim=-1
+    ) # (B, N)
 
-    coarse_mlp.eval()
-    fine_mlp.eval()
-    return coarse_mlp, fine_mlp
+    weights = T * alpha
+    rgb_map = torch.sum(weights[:, :, None] * rgb, dim=1)
+
+    if white_bkgd:
+        acc = weights.sum(dim=-1, keepdim=True)
+        rgb_map = rgb_map + (1.0 - acc)
+
+    return rgb_map, weights
